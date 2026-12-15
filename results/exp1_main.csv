@@ -1,0 +1,7 @@
+name,category,base_med_ms,base_stdev_ms,def_med_ms,def_stdev_ms,td_med_ms,td_stdev_ms,def_vs_base,td_vs_base,td_vs_def,td_gain_over_def_pct,def_hot_text_B,td_hot_text_B,hot_text_delta_B,hot_text_delta_pct,rodata_delta_B,dup_preds,added_insts,elim_uncond_jmps
+lua,Positive (Interpreter),307.84,4.47,304.54,9.18,257.85,4.25,1.011,1.194,1.181,15.33,45586,46290,704,1.54,0,17,153,24750024
+vm_bench,Positive (Bytecode VM),1003.8,11.54,956.9,10.33,890.51,1.98,1.049,1.127,1.075,6.94,1274,1611,337,26.45,0,12,84,25000004
+fsm_bench,Positive (32-state FSM),298.42,7.49,244.73,3.65,179.14,2.03,1.219,1.666,1.366,26.8,1297,1986,689,53.12,0,23,184,8911657
+neg_matmul,Negative (Compute-bound),196.29,1.96,195.58,1.73,200.08,5.54,1.004,0.981,0.978,-2.3,685,685,0,0.0,0,0,0,0
+neg_gather,Negative (Memory-bound),121.82,1.72,120.97,1.06,120.12,2.04,1.007,1.014,1.007,0.7,552,552,0,0.0,0,0,0,0
+neg_skewed_switch,Negative (95%-skewed switch),168.79,1.59,86.96,1.52,85.73,1.65,1.941,1.969,1.014,1.41,614,614,0,0.0,0,0,0,0

@@ -1,0 +1,7 @@
+name,category,base_median_ms,base_mean_ms,base_stdev_ms,bolt_def_median_ms,bolt_def_mean_ms,bolt_def_stdev_ms,def_vs_base_speedup,base_text_bytes,def_text_bytes,checksum
+lua,Positive (Interpreter),310.312,312.736,8.277,309.651,305.401,10.109,1.0021,259026,413799,CHECKSUM=1.274224047|259424|1342105043
+vm_bench,Positive (Bytecode VM),1028.612,1028.683,12.341,983.202,988.716,18.547,1.0462,3521,5756,CHECKSUM=1145598393593474057
+fsm_bench,Positive (32-state FSM),297.663,298.241,8.637,247.707,247.732,2.954,1.2017,3534,5734,CHECKSUM=1880405362038985868
+neg_matmul,Negative (Compute-bound),199.698,200.597,4.242,199.917,199.944,5.006,0.9989,1957,3272,CHECKSUM=7183640657920
+neg_gather,Negative (Memory-bound),127.662,126.675,2.764,125.424,125.578,0.945,1.0178,1657,2661,CHECKSUM=7939396144799185788
+neg_skewed_switch,Negative (95%-skewed switch),169.074,168.671,1.333,88.146,88.645,1.592,1.9181,1989,3159,CHECKSUM=15738400508036622442

@@ -1,0 +1,7 @@
+name,category,base_median_ms,base_mean_ms,base_stdev_ms,bolt_def_median_ms,bolt_def_mean_ms,bolt_def_stdev_ms,def_vs_base_speedup,base_text_bytes,def_text_bytes,checksum,bolt_td_median_ms,bolt_td_mean_ms,bolt_td_stdev_ms,td_vs_base_speedup,td_vs_def_speedup,td_text_bytes
+lua,Positive (Interpreter),307.47,310.59,8.747,304.468,289.55,26.563,1.0099,259026,413735,CHECKSUM=1.274224047|259424|1342105043,256.205,255.343,4.276,1.2001,1.1884,414181
+vm_bench,Positive (Bytecode VM),1033.892,1030.535,51.659,960.447,962.795,9.318,1.0765,3521,5756,CHECKSUM=1145598393593474057,885.41,885.983,1.751,1.1677,1.0847,6093
+fsm_bench,Positive (32-state FSM),293.119,291.496,3.49,240.956,242.926,7.533,1.2165,3534,5734,CHECKSUM=1880405362038985868,182.125,180.957,2.384,1.6094,1.323,6423
+neg_matmul,Negative (Compute-bound),194.981,194.844,1.31,196.962,198.021,3.603,0.9899,1957,3272,CHECKSUM=7183640657920,197.239,196.423,3.765,0.9885,0.9986,3272
+neg_gather,Negative (Memory-bound),124.669,125.354,1.976,121.698,121.71,1.115,1.0244,1657,2661,CHECKSUM=7939396144799185788,123.803,124.283,2.001,1.007,0.983,2661
+neg_skewed_switch,Negative (95%-skewed switch),169.639,169.731,1.436,89.687,88.855,1.785,1.8914,1989,3159,CHECKSUM=15738400508036622442,87.825,87.928,2.894,1.9315,1.0212,3159

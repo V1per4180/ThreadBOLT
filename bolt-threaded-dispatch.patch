@@ -1,0 +1,947 @@
+diff --git a/bolt/include/bolt/Passes/ThreadedDispatch.h b/bolt/include/bolt/Passes/ThreadedDispatch.h
+new file mode 100644
+index 000000000..6b5e491d2
+--- /dev/null
++++ b/bolt/include/bolt/Passes/ThreadedDispatch.h
+@@ -0,0 +1,48 @@
++//===- bolt/Passes/ThreadedDispatch.h - Threaded dispatch duplication -----===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This pass performs profile-guided jump-table threaded dispatch duplication
++// for interpreter and state-machine switch loops with dispersed targets.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_THREADED_DISPATCH_H
++#define BOLT_PASSES_THREADED_DISPATCH_H
++
++#include "bolt/Passes/BinaryPasses.h"
++#include <atomic>
++
++namespace llvm {
++namespace bolt {
++
++class ThreadedDispatch : public BinaryFunctionPass {
++private:
++  std::atomic<uint64_t> ModifiedFunctions{0};
++  std::atomic<uint64_t> HubsPattern1{0};
++  std::atomic<uint64_t> HubsPattern2{0};
++  std::atomic<uint64_t> HubsPattern2Latched{0};
++  std::atomic<uint64_t> DuplicatedPreds{0};
++  std::atomic<uint64_t> EliminatedUncondJumps{0};
++  std::atomic<uint64_t> AddedStaticInsts{0};
++
++  bool shouldOptimize(const BinaryFunction &BF) const override;
++  void runOnFunction(BinaryFunction &BF);
++
++public:
++  explicit ThreadedDispatch(const cl::opt<bool> &PrintPass)
++      : BinaryFunctionPass(PrintPass) {}
++
++  const char *getName() const override { return "threaded-dispatch"; }
++
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/lib/Passes/CMakeLists.txt b/bolt/lib/Passes/CMakeLists.txt
+index a7514d4be..307eb3a89 100644
+--- a/bolt/lib/Passes/CMakeLists.txt
++++ b/bolt/lib/Passes/CMakeLists.txt
+@@ -45,6 +45,7 @@ add_llvm_library(LLVMBOLTPasses
+   StackReachingUses.cpp
+   StokeInfo.cpp
+   TailDuplication.cpp
++  ThreadedDispatch.cpp
+   ThreeWayBranch.cpp
+   ValidateInternalCalls.cpp
+   ValidateMemRefs.cpp
+diff --git a/bolt/lib/Passes/ThreadedDispatch.cpp b/bolt/lib/Passes/ThreadedDispatch.cpp
+new file mode 100644
+index 000000000..d0ac0fdc7
+--- /dev/null
++++ b/bolt/lib/Passes/ThreadedDispatch.cpp
+@@ -0,0 +1,654 @@
++//===- bolt/Passes/ThreadedDispatch.cpp - Threaded dispatch duplication ---===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This pass implements profile-guided jump-table threaded dispatch duplication
++// for interpreter and state-machine dispatch hubs whose jump targets are too
++// dispersed for IndirectCallPromotion.
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/ThreadedDispatch.h"
++#include "bolt/Core/BinaryBasicBlock.h"
++#include "bolt/Core/BinaryFunction.h"
++#include "bolt/Core/JumpTable.h"
++#include "bolt/Core/MCPlus.h"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/CodeGen/TargetOpcodes.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/Debug.h"
++#include "llvm/Support/Format.h"
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++#define DEBUG_TYPE "threaded-dispatch"
++
++using namespace llvm;
++
++namespace opts {
++
++extern cl::OptionCategory BoltOptCategory;
++
++static cl::opt<bool> ThreadedDispatchFlag(
++    "threaded-dispatch",
++    cl::desc("enable profile-guided jump-table threaded dispatch duplication"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
++static cl::opt<uint64_t> ThreadedDispatchMinExec(
++    "threaded-dispatch-min-exec",
++    cl::desc("minimum execution count of a dispatch hub to consider"),
++    cl::init(10000), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> ThreadedDispatchMinPreds(
++    "threaded-dispatch-min-preds",
++    cl::desc("minimum number of predecessors on a dispatch hub"), cl::init(4),
++    cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> ThreadedDispatchMaxInsts(
++    "threaded-dispatch-max-insts",
++    cl::desc("maximum number of non-pseudo instructions in dispatch chain"),
++    cl::init(16), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> ThreadedDispatchMaxDupPreds(
++    "threaded-dispatch-max-dup-preds",
++    cl::desc("maximum number of hot predecessors duplicated per hub"),
++    cl::init(64), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<double> ThreadedDispatchMaxTopRatio(
++    "threaded-dispatch-max-top-ratio",
++    cl::desc(
++        "maximum single-target share of jump table before deferring to ICP"),
++    cl::init(0.70), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<double> ThreadedDispatchMinPredShare(
++    "threaded-dispatch-min-pred-share",
++    cl::desc(
++        "minimum edge share of hub execution count for duplicating a pred"),
++    cl::init(0.005), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<bool> ThreadedDispatchDryRun(
++    "threaded-dispatch-dry-run",
++    cl::desc(
++        "scan and report threaded dispatch candidates without modifying CFG"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
++} // namespace opts
++
++namespace llvm {
++namespace bolt {
++
++namespace {
++
++enum class HubPattern {
++  SingleBlock,       // Pattern 1: HubBB
++  TwoBlockGuarded,   // Pattern 2: FetchBB -> JumpBB
++  ThreeBlockLatched, // Pattern 2-Latched: LatchBB -> FetchBB -> JumpBB
++};
++
++struct DispatchChain {
++  SmallVector<BinaryBasicBlock *, 3> Blocks; // EntryBB, ..., JumpBB
++  HubPattern Pattern = HubPattern::SingleBlock;
++  unsigned NumInsts = 0;
++  uint64_t EntryCount = 0;
++  unsigned ActiveTargets = 0;
++  double TopRatio = 0.0;
++  double EntropyBits = 0.0;
++};
++
++struct PredCandidate {
++  BinaryBasicBlock *BB;
++  uint64_t EdgeCount;
++};
++
++bool isSafeHubBlock(const BinaryBasicBlock &BB, const BinaryContext &BC) {
++  if (BB.isEntryPoint() || BB.isLandingPad() || BB.empty())
++    return false;
++  for (const MCInst &Inst : BB) {
++    if (BC.MIB->isCall(Inst) || BC.MIB->isCFI(Inst) ||
++        BC.MIB->isDynamicBranch(Inst) || BC.MIB->isUnsupportedInstruction(Inst))
++      return false;
++    if (Inst.getOpcode() == TargetOpcode::INLINEASM)
++      return false;
++  }
++  return true;
++}
++
++uint64_t getTotalOutCount(const BinaryBasicBlock &BB) {
++  uint64_t Total = 0;
++  for (const auto &BI : BB.branch_info()) {
++    if (BI.Count != BinaryBasicBlock::COUNT_NO_PROFILE)
++      Total += BI.Count;
++  }
++  return Total;
++}
++
++bool hasHotEdgeTo(const BinaryBasicBlock &From, const BinaryBasicBlock &To,
++                  double MinFrac) {
++  if (From.succ_size() == 1)
++    return From.getSuccessor() == &To;
++  if (From.succ_size() != 2)
++    return false;
++  const BinaryBasicBlock *S0 = From.getConditionalSuccessor(true);
++  const BinaryBasicBlock *S1 = From.getConditionalSuccessor(false);
++  if (S0 == S1 || (S0 != &To && S1 != &To))
++    return false;
++  uint64_t Total = getTotalOutCount(From);
++  if (Total == 0)
++    return false;
++  uint64_t Edge = From.getBranchInfo(To).Count;
++  if (Edge == BinaryBasicBlock::COUNT_NO_PROFILE)
++    return false;
++  return static_cast<double>(Edge) >= MinFrac * static_cast<double>(Total);
++}
++
++bool checkJumpTableDispersion(const BinaryBasicBlock &JumpBB,
++                              unsigned &ActiveTargets, double &TopRatio,
++                              double &EntropyBits) {
++  uint64_t TotalW = 0;
++  uint64_t MaxW = 0;
++  SmallVector<uint64_t, 64> Weights;
++  for (const auto &BI : JumpBB.branch_info()) {
++    if (BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE || BI.Count == 0)
++      continue;
++    Weights.push_back(BI.Count);
++    TotalW += BI.Count;
++    if (BI.Count > MaxW)
++      MaxW = BI.Count;
++  }
++  if (TotalW == 0)
++    return false;
++
++  ActiveTargets = 0;
++  EntropyBits = 0.0;
++  for (uint64_t W : Weights) {
++    double P = static_cast<double>(W) / static_cast<double>(TotalW);
++    if (P > 0.01)
++      ++ActiveTargets;
++    if (P > 0.0)
++      EntropyBits -= P * std::log2(P);
++  }
++  TopRatio = static_cast<double>(MaxW) / static_cast<double>(TotalW);
++
++  return ActiveTargets >= 3 && TopRatio <= opts::ThreadedDispatchMaxTopRatio &&
++         EntropyBits >= 1.2;
++}
++
++void cloneInstructionsWithoutLocAnnotations(const BinaryBasicBlock &Src,
++                                            BinaryBasicBlock &Dst,
++                                            const BinaryContext &BC) {
++  for (const MCInst &Inst : Src) {
++    if (BC.MIB->isPseudo(Inst))
++      continue;
++    MCInst Copy = Inst;
++    BC.MIB->removeAnnotation(Copy, MCPlus::MCAnnotation::kLabel);
++    BC.MIB->removeAnnotation(Copy, MCPlus::MCAnnotation::kOffset);
++    BC.MIB->removeAnnotation(Copy, MCPlus::MCAnnotation::kSize);
++    Dst.addInstruction(Copy);
++  }
++}
++
++bool isEligiblePred(BinaryBasicBlock *PredBB, const DispatchChain &Chain,
++                    uint64_t MinPredEdge, const BinaryContext &BC,
++                    uint64_t &OutEdgeCount) {
++  if (!PredBB || llvm::is_contained(Chain.Blocks, PredBB))
++    return false;
++  if (PredBB->isLandingPad() || PredBB->hasJumpTable())
++    return false;
++  BinaryBasicBlock *EntryBB = Chain.Blocks.front();
++  if (PredBB->succ_size() != 1 || PredBB->getSuccessor() != EntryBB)
++    return false;
++
++  const BinaryBasicBlock::BinaryBranchInfo &BI =
++      PredBB->getBranchInfo(*EntryBB);
++  if (BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE || BI.Count < MinPredEdge)
++    return false;
++
++  const MCSymbol *TBB = nullptr;
++  const MCSymbol *FBB = nullptr;
++  MCInst *CondBranch = nullptr;
++  MCInst *UncondBranch = nullptr;
++  if (!PredBB->analyzeBranch(TBB, FBB, CondBranch, UncondBranch))
++    return false;
++  if (CondBranch != nullptr)
++    return false;
++  if (UncondBranch != nullptr && TBB != EntryBB->getLabel())
++    return false;
++
++  // Ensure PredBB does not end with a call or unsupported barrier.
++  if (const MCInst *Last = PredBB->getLastNonPseudoInstr()) {
++    if (BC.MIB->isCall(*Last) || BC.MIB->isReturn(*Last))
++      return false;
++  }
++
++  OutEdgeCount = BI.Count;
++  return true;
++}
++
++} // namespace
++
++bool ThreadedDispatch::shouldOptimize(const BinaryFunction &BF) const {
++  if (!BF.hasCFG() || !BF.hasValidProfile() || BF.isIgnored() || !BF.isSimple())
++    return false;
++  if (!BF.hasJumpTables() || BF.empty())
++    return false;
++  for (const BinaryBasicBlock &BB : BF) {
++    if (BB.getExecutionCount() == BinaryBasicBlock::COUNT_NO_PROFILE)
++      return false;
++  }
++  return true;
++}
++
++void ThreadedDispatch::runOnFunction(BinaryFunction &BF) {
++  BinaryContext &BC = BF.getBinaryContext();
++
++  uint64_t OrigHotInsts = 0;
++  for (const BinaryBasicBlock &BB : BF) {
++    if (BB.getKnownExecutionCount() > 0)
++      OrigHotInsts += BB.getNumNonPseudos();
++  }
++  const uint64_t FuncInstBudget = std::max<uint64_t>(512, OrigHotInsts / 2);
++  uint64_t FuncAddedInsts = 0;
++
++  SmallVector<BinaryBasicBlock *, 32> JTBlocks;
++  for (BinaryBasicBlock &BB : BF) {
++    if (BB.hasJumpTable())
++      JTBlocks.push_back(&BB);
++  }
++
++  DenseSet<const BinaryBasicBlock *> TouchedBlocks;
++  bool ModifiedBF = false;
++
++  for (BinaryBasicBlock *JumpBB : JTBlocks) {
++    if (TouchedBlocks.count(JumpBB))
++      continue;
++
++    const JumpTable *JT = JumpBB->getJumpTable();
++    if (!JT || JT->Parents.size() != 1 || JT->Parents[0] != &BF || JT->IsSplit)
++      continue;
++    if (!isSafeHubBlock(*JumpBB, BC))
++      continue;
++
++    auto findDominantPred =
++        [&](BinaryBasicBlock *TargetBB, BinaryBasicBlock *ExcludeA,
++            BinaryBasicBlock *ExcludeB) -> BinaryBasicBlock * {
++      BinaryBasicBlock *Best = nullptr;
++      uint64_t BestEdge = 0;
++      for (BinaryBasicBlock *Cand : TargetBB->predecessors()) {
++        if (!Cand || Cand == TargetBB || Cand == ExcludeA || Cand == ExcludeB)
++          continue;
++        uint64_t E = Cand->getBranchInfo(*TargetBB).Count;
++        if (E != BinaryBasicBlock::COUNT_NO_PROFILE && E > BestEdge) {
++          BestEdge = E;
++          Best = Cand;
++        }
++      }
++      uint64_t TargetEC = TargetBB->getKnownExecutionCount();
++      if (!Best || Best->hasJumpTable() || !isSafeHubBlock(*Best, BC) ||
++          TargetEC == 0 ||
++          static_cast<double>(BestEdge) <
++              0.80 * static_cast<double>(TargetEC) ||
++          !hasHotEdgeTo(*Best, *TargetBB, 0.90))
++        return nullptr;
++      return Best;
++    };
++
++    DispatchChain Chain;
++    if (JumpBB->pred_size() >= opts::ThreadedDispatchMinPreds) {
++      Chain.Blocks.push_back(JumpBB);
++      Chain.Pattern = HubPattern::SingleBlock;
++    } else {
++      BinaryBasicBlock *FetchBB = findDominantPred(JumpBB, nullptr, nullptr);
++      if (!FetchBB)
++        continue;
++
++      if (FetchBB->pred_size() >= opts::ThreadedDispatchMinPreds) {
++        Chain.Blocks.push_back(FetchBB);
++        Chain.Blocks.push_back(JumpBB);
++        Chain.Pattern = HubPattern::TwoBlockGuarded;
++      } else {
++        BinaryBasicBlock *BestLatch =
++            findDominantPred(FetchBB, JumpBB, nullptr);
++        if (!BestLatch ||
++            BestLatch->pred_size() < opts::ThreadedDispatchMinPreds)
++          continue;
++
++        Chain.Blocks.push_back(BestLatch);
++        Chain.Blocks.push_back(FetchBB);
++        Chain.Blocks.push_back(JumpBB);
++        Chain.Pattern = HubPattern::ThreeBlockLatched;
++      }
++    }
++
++    if (llvm::any_of(Chain.Blocks, [&](const BinaryBasicBlock *B) {
++          return TouchedBlocks.count(B);
++        }))
++      continue;
++
++    unsigned TotalInsts = 0;
++    for (const BinaryBasicBlock *B : Chain.Blocks)
++      TotalInsts += B->getNumNonPseudos();
++    if (TotalInsts == 0 || TotalInsts > opts::ThreadedDispatchMaxInsts)
++      continue;
++    Chain.NumInsts = TotalInsts;
++
++    BinaryBasicBlock *EntryBB = Chain.Blocks.front();
++    Chain.EntryCount = EntryBB->getKnownExecutionCount();
++    if (Chain.EntryCount < opts::ThreadedDispatchMinExec)
++      continue;
++
++    if (!checkJumpTableDispersion(*JumpBB, Chain.ActiveTargets, Chain.TopRatio,
++                                  Chain.EntropyBits)) {
++      LLVM_DEBUG(dbgs() << "BOLT-DEBUG: ThreadedDispatch skipping " << BF
++                        << " @ " << EntryBB->getName()
++                        << " (ActiveTargets=" << Chain.ActiveTargets
++                        << ", TopRatio=" << format("%.3f", Chain.TopRatio)
++                        << ", H=" << format("%.2f", Chain.EntropyBits)
++                        << ")\n");
++      continue;
++    }
++
++    const uint64_t MinPredEdge = std::max<uint64_t>(
++        std::max<uint64_t>(1, opts::ThreadedDispatchMinExec / 20),
++        static_cast<uint64_t>(std::ceil(static_cast<double>(Chain.EntryCount) *
++                                        opts::ThreadedDispatchMinPredShare)));
++
++    SmallVector<PredCandidate, 64> Candidates;
++    for (BinaryBasicBlock *PredBB : EntryBB->predecessors()) {
++      if (TouchedBlocks.count(PredBB))
++        continue;
++      uint64_t EdgeCount = 0;
++      if (isEligiblePred(PredBB, Chain, MinPredEdge, BC, EdgeCount))
++        Candidates.push_back({PredBB, EdgeCount});
++    }
++
++    if (Candidates.size() < opts::ThreadedDispatchMinPreds)
++      continue;
++
++    llvm::sort(Candidates, [](const PredCandidate &A, const PredCandidate &B) {
++      if (A.EdgeCount != B.EdgeCount)
++        return A.EdgeCount > B.EdgeCount;
++      return A.BB->getIndex() < B.BB->getIndex();
++    });
++
++    SmallVector<PredCandidate, 64> Selected;
++    for (const PredCandidate &C : Candidates) {
++      if (Selected.size() >= opts::ThreadedDispatchMaxDupPreds)
++        break;
++      if (FuncAddedInsts + Chain.NumInsts > FuncInstBudget)
++        break;
++      Selected.push_back(C);
++      FuncAddedInsts += Chain.NumInsts;
++    }
++
++    if (Selected.empty())
++      continue;
++
++    const char *PatName = Chain.Pattern == HubPattern::SingleBlock
++                              ? "Pattern1(Single)"
++                              : (Chain.Pattern == HubPattern::TwoBlockGuarded
++                                     ? "Pattern2(TwoBlock)"
++                                     : "Pattern2(ThreeBlockLatched)");
++
++    if (opts::ThreadedDispatchDryRun) {
++      BC.outs() << "BOLT-INFO: ThreadedDispatch [DRY-RUN] " << BF << " "
++                << PatName << " entry=" << EntryBB->getName()
++                << " jump=" << JumpBB->getName() << " exec=" << Chain.EntryCount
++                << " insts=" << Chain.NumInsts
++                << " activeTargets=" << Chain.ActiveTargets
++                << " topRatio=" << format("%.3f", Chain.TopRatio)
++                << " entropy=" << format("%.2f", Chain.EntropyBits)
++                << " eligiblePreds=" << Candidates.size()
++                << " selectedPreds=" << Selected.size() << "\n";
++      continue;
++    }
++
++    LLVM_DEBUG(dbgs() << "BOLT-DEBUG: ThreadedDispatch transforming " << BF
++                      << " " << PatName << " entry=" << EntryBB->getName()
++                      << " selected=" << Selected.size() << "\n");
++
++    // Snapshot chain branch structure and probabilities before mutating.
++    const size_t K = Chain.Blocks.size();
++    struct ChainLinkMeta {
++      bool IsTwoWay = false;
++      BinaryBasicBlock *NextInChain = nullptr;
++      BinaryBasicBlock *SideExit = nullptr;
++      bool NextIsTaken = false; // true -> Successors[0], false -> Successors[1]
++      bool HadUncondBranch = false;
++      double NextFrac = 1.0;
++    };
++    SmallVector<ChainLinkMeta, 2> LinkMeta(K > 1 ? K - 1 : 0);
++    for (size_t I = 0; I + 1 < K; ++I) {
++      BinaryBasicBlock *Cur = Chain.Blocks[I];
++      BinaryBasicBlock *Next = Chain.Blocks[I + 1];
++      ChainLinkMeta &M = LinkMeta[I];
++      M.NextInChain = Next;
++
++      const MCSymbol *TBB = nullptr;
++      const MCSymbol *FBB = nullptr;
++      MCInst *CondBr = nullptr;
++      MCInst *UncondBr = nullptr;
++      bool Analyzed = Cur->analyzeBranch(TBB, FBB, CondBr, UncondBr);
++      (void)Analyzed;
++      assert(Analyzed && "Expected analyzable branch on non-terminal chain BB");
++      M.HadUncondBranch = (UncondBr != nullptr);
++
++      if (Cur->succ_size() == 1) {
++        M.IsTwoWay = false;
++        M.NextFrac = 1.0;
++      } else {
++        assert(Cur->succ_size() == 2 && CondBr != nullptr);
++        M.IsTwoWay = true;
++        BinaryBasicBlock *S0 = Cur->getConditionalSuccessor(true);
++        BinaryBasicBlock *S1 = Cur->getConditionalSuccessor(false);
++        M.NextIsTaken = (S0 == Next);
++        M.SideExit = M.NextIsTaken ? S1 : S0;
++        uint64_t Total = getTotalOutCount(*Cur);
++        uint64_t NextCnt = Cur->getBranchInfo(*Next).Count;
++        M.NextFrac = Total > 0 ? static_cast<double>(NextCnt) / Total : 1.0;
++      }
++    }
++
++    struct JTSuccProb {
++      BinaryBasicBlock *Target;
++      double Prob;
++    };
++    SmallVector<JTSuccProb, 64> JTProbs;
++    uint64_t TotalJTW = getTotalOutCount(*JumpBB);
++    for (auto [Succ, BI] :
++         llvm::zip(JumpBB->successors(), JumpBB->branch_info())) {
++      double P = 0.0;
++      if (TotalJTW > 0 && BI.Count != BinaryBasicBlock::COUNT_NO_PROFILE)
++        P = static_cast<double>(BI.Count) / static_cast<double>(TotalJTW);
++      JTProbs.push_back({Succ, P});
++    }
++
++    uint64_t TotalClonedFromEntry = 0;
++
++    for (const PredCandidate &Cand : Selected) {
++      BinaryBasicBlock *PredBB = Cand.BB;
++      uint64_t E = Cand.EdgeCount;
++      TotalClonedFromEntry += E;
++
++      // 1. Remove trailing unconditional jump to EntryBB from PredBB, if any.
++      const MCSymbol *PTBB = nullptr;
++      const MCSymbol *PFBB = nullptr;
++      MCInst *PCondBr = nullptr;
++      MCInst *PUncondBr = nullptr;
++      bool PAnalyzed = PredBB->analyzeBranch(PTBB, PFBB, PCondBr, PUncondBr);
++      (void)PAnalyzed;
++      assert(PAnalyzed && !PCondBr);
++      if (PUncondBr) {
++        PredBB->eraseInstruction(PredBB->findInstruction(PUncondBr));
++        EliminatedUncondJumps += E;
++      }
++      PredBB->removeSuccessor(EntryBB);
++
++      // 2. Inline Chain[0] into PredBB and create Cloned[1..K-1].
++      cloneInstructionsWithoutLocAnnotations(*Chain.Blocks[0], *PredBB, BC);
++
++      std::vector<std::unique_ptr<BinaryBasicBlock>> NewBBs;
++      SmallVector<BinaryBasicBlock *, 3> ClonedChain;
++      ClonedChain.push_back(PredBB);
++      for (size_t I = 1; I < K; ++I) {
++        MCSymbol *Sym;
++        {
++          auto L = BC.scopeLock();
++          Sym = BC.Ctx->createNamedTempSymbol("td");
++        }
++        auto NewBB = BF.createBasicBlock(Sym);
++        NewBB->setIsCold(false);
++        cloneInstructionsWithoutLocAnnotations(*Chain.Blocks[I], *NewBB, BC);
++        ClonedChain.push_back(NewBB.get());
++        NewBBs.push_back(std::move(NewBB));
++      }
++
++      // 3. Wire edges and retarget branch instructions along
++      // ClonedChain[0..K-2].
++      uint64_t CurE = E;
++      for (size_t I = 0; I + 1 < K; ++I) {
++        BinaryBasicBlock *CurBB = ClonedChain[I];
++        BinaryBasicBlock *NextBB = ClonedChain[I + 1];
++        const ChainLinkMeta &M = LinkMeta[I];
++
++        uint64_t NextE = static_cast<uint64_t>(std::llround(CurE * M.NextFrac));
++        NextE = std::min(NextE, CurE);
++        uint64_t SideE = CurE - NextE;
++
++        const MCSymbol *CTBB = nullptr;
++        const MCSymbol *CFBB = nullptr;
++        MCInst *CCondBr = nullptr;
++        MCInst *CUncondBr = nullptr;
++        bool CAnalyzed = CurBB->analyzeBranch(CTBB, CFBB, CCondBr, CUncondBr);
++        (void)CAnalyzed;
++        assert(CAnalyzed);
++
++        if (!M.IsTwoWay) {
++          if (CUncondBr)
++            BC.MIB->replaceBranchTarget(*CUncondBr, NextBB->getLabel(),
++                                        BC.Ctx.get());
++          CurBB->addSuccessor(NextBB, NextE, 0);
++        } else {
++          assert(CCondBr != nullptr);
++          if (M.NextIsTaken) {
++            BC.MIB->replaceBranchTarget(*CCondBr, NextBB->getLabel(),
++                                        BC.Ctx.get());
++            CurBB->addSuccessor(NextBB, NextE, 0);
++            CurBB->addSuccessor(M.SideExit, SideE, 0);
++            if (CUncondBr) {
++              BC.MIB->replaceBranchTarget(*CUncondBr, M.SideExit->getLabel(),
++                                          BC.Ctx.get());
++            } else {
++              // Original fell through to SideExit, but NextBB will be inserted
++              // right after CurBB in layout, so emit explicit branch to
++              // SideExit.
++              CurBB->addBranchInstruction(M.SideExit);
++            }
++          } else {
++            if (CUncondBr)
++              BC.MIB->replaceBranchTarget(*CUncondBr, NextBB->getLabel(),
++                                          BC.Ctx.get());
++            CurBB->addSuccessor(M.SideExit, SideE, 0);
++            CurBB->addSuccessor(NextBB, NextE, 0);
++          }
++        }
++
++        NextBB->setExecutionCount(NextE);
++        CurE = NextE;
++      }
++
++      // 4. Wire JumpTable outgoing edges on FinalBB = ClonedChain.back().
++      BinaryBasicBlock *FinalBB = ClonedChain.back();
++      for (const JTSuccProb &JP : JTProbs) {
++        uint64_t TargetCnt =
++            static_cast<uint64_t>(std::llround(CurE * JP.Prob));
++        FinalBB->addSuccessor(JP.Target, TargetCnt, 0);
++      }
++
++      // 5. Insert Cloned[1..K-1] right after PredBB in BF layout.
++      if (!NewBBs.empty()) {
++        BF.insertBasicBlocks(PredBB, std::move(NewBBs),
++                             /*UpdateLayout=*/true,
++                             /*UpdateCFIState=*/true,
++                             /*RecomputeLandingPads=*/false);
++      }
++
++      for (BinaryBasicBlock *CB : ClonedChain) {
++        assert(CB->validateSuccessorInvariants() &&
++               "ThreadedDispatch broke CFG invariants on cloned block");
++        TouchedBlocks.insert(CB);
++      }
++
++      ++DuplicatedPreds;
++      AddedStaticInsts += Chain.NumInsts;
++    }
++
++    // 6. Deduct cloned flow from the original Chain blocks.
++    uint64_t CurRemoved = TotalClonedFromEntry;
++    for (size_t I = 0; I < K; ++I) {
++      BinaryBasicBlock *OrigBB = Chain.Blocks[I];
++      uint64_t OrigEC = OrigBB->getKnownExecutionCount();
++      uint64_t Rem = std::min(OrigEC, CurRemoved);
++      uint64_t NewEC = OrigEC - Rem;
++      double Ratio =
++          OrigEC > 0 ? static_cast<double>(NewEC) / static_cast<double>(OrigEC)
++                     : 0.0;
++      OrigBB->adjustExecutionCount(Ratio);
++      if (I + 1 < K) {
++        CurRemoved = static_cast<uint64_t>(
++            std::llround(static_cast<double>(Rem) * LinkMeta[I].NextFrac));
++      }
++      TouchedBlocks.insert(OrigBB);
++    }
++
++    ModifiedBF = true;
++    switch (Chain.Pattern) {
++    case HubPattern::SingleBlock:
++      ++HubsPattern1;
++      break;
++    case HubPattern::TwoBlockGuarded:
++      ++HubsPattern2;
++      break;
++    case HubPattern::ThreeBlockLatched:
++      ++HubsPattern2Latched;
++      break;
++    }
++  }
++
++  if (ModifiedBF) {
++    BF.getLayout().updateLayoutIndices();
++    ++ModifiedFunctions;
++  }
++}
++
++Error ThreadedDispatch::runOnFunctions(BinaryContext &BC) {
++  if (!opts::ThreadedDispatchFlag)
++    return Error::success();
++
++  for (auto &It : BC.getBinaryFunctions()) {
++    BinaryFunction &BF = It.second;
++    if (!shouldOptimize(BF))
++      continue;
++    runOnFunction(BF);
++  }
++
++  if (!opts::ThreadedDispatchDryRun) {
++    BC.outs() << "BOLT-INFO: ThreadedDispatch: modified " << ModifiedFunctions
++              << " functions, hubs(P1=" << HubsPattern1
++              << ", P2=" << HubsPattern2
++              << ", P2Latched=" << HubsPattern2Latched
++              << "), duplicatedPreds=" << DuplicatedPreds
++              << ", eliminatedDynamicUncondJumps=" << EliminatedUncondJumps
++              << ", addedStaticInsts=" << AddedStaticInsts << "\n";
++  }
++  return Error::success();
++}
++
++} // namespace bolt
++} // namespace llvm
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 9bc3f1b62..834454507 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -37,6 +37,7 @@
+ #include "bolt/Passes/SplitFunctions.h"
+ #include "bolt/Passes/StokeInfo.h"
+ #include "bolt/Passes/TailDuplication.h"
++#include "bolt/Passes/ThreadedDispatch.h"
+ #include "bolt/Passes/ThreeWayBranch.h"
+ #include "bolt/Passes/ValidateInternalCalls.h"
+ #include "bolt/Passes/ValidateMemRefs.h"
+@@ -226,6 +227,11 @@ static cl::opt<bool> PrintVeneerElimination(
+     cl::desc("print functions after veneer elimination pass"), cl::Hidden,
+     cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool> PrintThreadedDispatch(
++    "print-threaded-dispatch",
++    cl::desc("print functions after threaded dispatch pass"), cl::Hidden,
++    cl::cat(BoltOptCategory));
++
+ static cl::opt<bool>
+     PrintUCE("print-uce",
+              cl::desc("print functions after unreachable code elimination"),
+@@ -463,6 +469,9 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   Manager.registerPass(std::make_unique<ThreeWayBranch>(),
+                        opts::ThreeWayBranchFlag);
+ 
++  Manager.registerPass(
++      std::make_unique<ThreadedDispatch>(PrintThreadedDispatch));
++
+   Manager.registerPass(std::make_unique<ReorderBasicBlocks>(PrintReordered));
+ 
+   Manager.registerPass(std::make_unique<EliminateUnreachableBlocks>(PrintUCE),
+diff --git a/bolt/test/X86/threaded-dispatch-skewed-skip.s b/bolt/test/X86/threaded-dispatch-skewed-skip.s
+new file mode 100644
+index 000000000..dfeb8d5b7
+--- /dev/null
++++ b/bolt/test/X86/threaded-dispatch-skewed-skip.s
+@@ -0,0 +1,82 @@
++## Verify --threaded-dispatch skips highly skewed jump tables (deferring to ICP)
++## and produces zero modifications when the zero-regression guard triggers.
++
++# REQUIRES: system-linux
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-strip --strip-unneeded %t.o
++# RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q
++# RUN: llvm-bolt %t.exe --data %t.fdata --relocs \
++# RUN:   --reorder-blocks=ext-tsp --icp=all \
++# RUN:   --threaded-dispatch -o %t.out | FileCheck %s
++# RUN: llvm-objdump -d %t.out | FileCheck %s --check-prefix=CHECK-ASM
++
++# CHECK: BOLT-INFO: ThreadedDispatch: modified 0 functions, hubs(P1=0, P2=0, P2Latched=0), duplicatedPreds=0, eliminatedDynamicUncondJumps=0, addedStaticInsts=0
++
++# CHECK-ASM: <main>:
++# CHECK-ASM: jmpq *
++# CHECK-ASM-NOT: jmpq *
++
++  .text
++  .globl main
++  .type main, %function
++  .size main, .Lend-main
++main:
++  .cfi_startproc
++  xor %ecx, %ecx
++Lentry_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lentry_br# 1 main #Lfetch_hub# 0 1
++Lfetch_hub:
++  movzbl (%rdi), %eax
++  inc %rdi
++  cmpl $3, %eax
++Lfetch_br:
++  ja Ldefault
++# FDATA: 1 main #Lfetch_br# 1 main #Ldefault# 0 1
++# FDATA: 1 main #Lfetch_br# 1 main #Ljump_bb# 0 40000
++Ljump_bb:
++  jmpq *JT(,%rax,8)
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase0# 0 37000
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase1# 0 1000
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase2# 0 1000
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase3# 0 1000
++
++Lcase0:
++  add $1, %rcx
++Lc0_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc0_br# 1 main #Lfetch_hub# 0 37000
++
++Lcase1:
++  add $2, %rcx
++Lc1_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc1_br# 1 main #Lfetch_hub# 0 1000
++
++Lcase2:
++  add $3, %rcx
++Lc2_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc2_br# 1 main #Lfetch_hub# 0 1000
++
++Lcase3:
++  add $4, %rcx
++Lc3_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc3_br# 1 main #Lfetch_hub# 0 1000
++
++Ldefault:
++  mov %rcx, %rax
++  retq
++  .cfi_endproc
++.Lend:
++
++  .rodata
++  .align 8
++JT:
++  .quad Lcase0
++  .quad Lcase1
++  .quad Lcase2
++  .quad Lcase3
+diff --git a/bolt/test/X86/threaded-dispatch.s b/bolt/test/X86/threaded-dispatch.s
+new file mode 100644
+index 000000000..dbef16785
+--- /dev/null
++++ b/bolt/test/X86/threaded-dispatch.s
+@@ -0,0 +1,93 @@
++## Verify --threaded-dispatch duplicates a guarded two-block switch dispatch
++## hub into hot predecessors while preserving the original hub for cold paths.
++
++# REQUIRES: system-linux
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-strip --strip-unneeded %t.o
++# RUN: %clang %cflags -no-pie %t.o -o %t.exe -Wl,-q
++# RUN: llvm-bolt %t.exe --data %t.fdata --relocs \
++# RUN:   --reorder-blocks=ext-tsp --split-functions \
++# RUN:   --threaded-dispatch --print-threaded-dispatch \
++# RUN:   -o %t.out | FileCheck %s
++# RUN: llvm-objdump -d %t.out | FileCheck %s --check-prefix=CHECK-ASM
++
++# CHECK: BOLT-INFO: ThreadedDispatch: modified 1 functions, hubs(P1=0, P2=1, P2Latched=0), duplicatedPreds=4, eliminatedDynamicUncondJumps=40000, addedStaticInsts=20
++# CHECK: Binary Function "main" after threaded-dispatch
++
++# CHECK-ASM: <main>:
++# CHECK-ASM: jmpq *
++# CHECK-ASM: jmpq *
++# CHECK-ASM: jmpq *
++# CHECK-ASM: jmpq *
++# CHECK-ASM: jmpq *
++# CHECK-ASM-NOT: jmpq *
++
++  .text
++  .globl main
++  .type main, %function
++  .size main, .Lend-main
++main:
++  .cfi_startproc
++  xor %ecx, %ecx
++Lentry_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lentry_br# 1 main #Lfetch_hub# 0 1
++Lfetch_hub:
++  movzbl (%rdi), %eax
++  inc %rdi
++  cmpl $4, %eax
++Lfetch_br:
++  ja Ldefault
++# FDATA: 1 main #Lfetch_br# 1 main #Ldefault# 0 1
++# FDATA: 1 main #Lfetch_br# 1 main #Ljump_bb# 0 40000
++Ljump_bb:
++  jmpq *JT(,%rax,8)
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase0# 0 10000
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase1# 0 10000
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase2# 0 10000
++# FDATA: 1 main #Ljump_bb# 1 main #Lcase3# 0 10000
++
++Lcase0:
++  add $1, %rcx
++Lc0_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc0_br# 1 main #Lfetch_hub# 0 10000
++
++Lcase1:
++  add $2, %rcx
++Lc1_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc1_br# 1 main #Lfetch_hub# 0 10000
++
++Lcase2:
++  add $3, %rcx
++Lc2_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc2_br# 1 main #Lfetch_hub# 0 10000
++
++Lcase3:
++  add $4, %rcx
++Lc3_br:
++  jmp Lfetch_hub
++# FDATA: 1 main #Lc3_br# 1 main #Lfetch_hub# 0 10000
++
++Lcase4:
++  add $5, %rcx
++  jmp Lfetch_hub
++
++Ldefault:
++  mov %rcx, %rax
++  retq
++  .cfi_endproc
++.Lend:
++
++  .rodata
++  .align 8
++JT:
++  .quad Lcase0
++  .quad Lcase1
++  .quad Lcase2
++  .quad Lcase3
++  .quad Lcase4

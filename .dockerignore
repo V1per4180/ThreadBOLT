@@ -1,0 +1,12 @@
+results/
+prerun/
+learning_guide/
+docs/
+IMPLEMENTATION_PLAN.md
+设计文档.md
+*.tar
+*.tar.gz
+!benchmarks/lua/lua-5.4.7.tar.gz
+*.png
+*.html
+__pycache__/

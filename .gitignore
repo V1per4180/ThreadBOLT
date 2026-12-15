@@ -1,0 +1,25 @@
+# 个人学习资料与展示草稿（不纳入交付仓库）
+learning_guide/
+bolt_product_pitch.html
+课程作业一要求.png
+
+# 开发过程草稿、源码笔记与前期选题预研
+IMPLEMENTATION_PLAN.md
+prerun/
+docs/
+
+# 临时文件与本地构建/评测产物
+__pycache__/
+*.py[cod]
+*.o
+*.a
+*.so
+*.fdata
+*.bolt
+*.out
+*.log
+*.tmp
+*.zip
+*.tar
+.DS_Store
+Thumbs.db
