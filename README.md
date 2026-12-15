@@ -52,30 +52,19 @@
 ### 方式一：直接拉取 GHCR 预构建镜像（推荐，秒级复现）
 
 ```bash
-docker pull ghcr.io/<your-github-user>/bolt-threaded-dispatch:latest
-docker run --rm ghcr.io/<your-github-user>/bolt-threaded-dispatch:latest
+docker pull ghcr.io/V1per4180/bolt-threaded-dispatch:latest
+docker run --rm ghcr.io/V1per4180/bolt-threaded-dispatch:latest
 ```
 
 ### 方式二：克隆仓库后本地从源码一键构建
 
 ```bash
-git clone https://github.com/<your-github-user>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/V1per4180/ThreadBOLT.git
+cd ThreadBOLT
 
 # 自动拉取基线 LLVM、应用 bolt-threaded-dispatch.patch、编译 llvm-bolt 与 6 个基准
-docker build -t bolt-threaded-dispatch:latest .
-
-# 中国大陆网络环境可切换清华镜像源加速拉取 llvm-project：
-# docker build --build-arg LLVM_REPO=https://mirrors.tuna.tsinghua.edu.cn/git/llvm-project.git -t bolt-threaded-dispatch:latest .
+docker build -t bolt-threaded-dispatch:latest 
 
 # 运行全流程插桩、重写、正确性比对与性能对比
 docker run --rm bolt-threaded-dispatch:latest
 ```
-
-### 测速说明
-- 容器入口脚本会先完成插桩与二进制重写，再以交替轮次（`Base → BOLT-Default → BOLT-TD`）测速，降低动态调频与核迁移引入的测量波动；
-- 如需绑定指定 CPU 核心（如 P-core 0），可传入环境变量：
-  ```bash
-  docker run --rm -e BOLT_PIN_CORE=0 bolt-threaded-dispatch:latest
-  ```
-- 建议在 **x86_64 Linux / WSL2 且插电高性能模式**下运行性能对比。
