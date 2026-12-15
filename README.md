@@ -63,8 +63,11 @@ git clone https://github.com/V1per4180/ThreadBOLT.git
 cd ThreadBOLT
 
 # 自动拉取基线 LLVM、应用 bolt-threaded-dispatch.patch、编译 llvm-bolt 与 6 个基准
-docker build -t bolt-threaded-dispatch:latest 
+docker build -t bolt-threaded-dispatch:latest .
+
+# 若超时可以加上清华源镜像参数
+# docker build --build-arg LLVM_REPO=https://mirrors.tuna.tsinghua.edu.cn/git/llvm-project.git -t bolt-threaded-dispatch:latest .
 
 # 运行全流程插桩、重写、正确性比对与性能对比
-docker run --rm bolt-threaded-dispatch:latest
+docker run --rm -e BOLT_PIN_CORE=0 bolt-threaded-dispatch:latest
 ```

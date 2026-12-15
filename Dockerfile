@@ -4,7 +4,7 @@
 ARG LLVM_REPO=https://github.com/llvm/llvm-project.git
 ARG LLVM_COMMIT=ad1e9e566d084646daad6fb5cc47fc932b0fdea4
 
-FROM ubuntu:24.04 AS builder
+FROM ubuntu:26.04 AS builder
 ARG LLVM_REPO
 ARG LLVM_COMMIT
 ENV DEBIAN_FRONTEND=noninteractive
@@ -58,7 +58,7 @@ RUN mkdir -p /out/benchmarks/lua /out/benchmarks/vm_bench /out/benchmarks/fsm_be
     done
 
 # Minimal runtime image (~180 MB)
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && \
