@@ -73,8 +73,8 @@ def measure_interleaved(bins_map, args, warmup=1, runs=5):
                 raise AssertionError(f"Output mismatch in run ({k}): {out!r} vs {expected!r}")
             times[k].append((t1 - t0) * 1000.0)
 
-    meds = {k: statistics.median(v) for k in times}
-    stdevs = {k: (statistics.stdev(v) if len(v) > 1 else 0.0) for k in times}
+    meds = {k: statistics.median(v) for k, v in times.items()}
+    stdevs = {k: (statistics.stdev(v) if len(v) > 1 else 0.0) for k, v in times.items()}
     return expected, meds, stdevs
 
 
