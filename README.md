@@ -49,14 +49,7 @@
 
 ## 快速复现（Docker）
 
-### 方式一：拉取 GHCR 预构建镜像（需要镜像已发布且有读取权限）
-
-```bash
-docker pull ghcr.io/v1per4180/bolt-threaded-dispatch:latest
-docker run --rm ghcr.io/v1per4180/bolt-threaded-dispatch:latest
-```
-
-### 方式二：克隆仓库后本地从源码一键构建
+### 克隆仓库后本地从源码一键构建
 
 ```bash
 git clone https://github.com/V1per4180/ThreadBOLT.git
