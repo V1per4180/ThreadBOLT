@@ -4,22 +4,33 @@
 ARG LLVM_REPO=https://github.com/llvm/llvm-project.git
 ARG LLVM_COMMIT=ad1e9e566d084646daad6fb5cc47fc932b0fdea4
 
-FROM ubuntu:26.04 AS builder
-ARG LLVM_REPO
-ARG LLVM_COMMIT
+FROM ubuntu:26.04 AS base
+ARG UBUNTU_MIRROR
 ENV DEBIAN_FRONTEND=noninteractive
+RUN if [ -n "$UBUNTU_MIRROR" ]; then \
+      sed -i "s|^URIs: .*|URIs: ${UBUNTU_MIRROR%/}/|" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi && \
+    printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' > /etc/apt/apt.conf.d/80-retries && \
+    rm -f /etc/apt/apt.conf.d/docker-clean
 
-RUN apt-get update && \
+FROM base AS build-deps
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    apt-get update --error-on=any && \
     apt-get install -y --no-install-recommends \
       git ca-certificates cmake ninja-build clang lld gcc g++ make python3 && \
     rm -rf /var/lib/apt/lists/*
+
+FROM build-deps AS builder
+ARG LLVM_REPO
+ARG LLVM_COMMIT
 
 WORKDIR /src
 COPY bolt-threaded-dispatch.patch /src/bolt-threaded-dispatch.patch
 COPY benchmarks /src/benchmarks
 
 # Fetch exact baseline LLVM commit and apply --threaded-dispatch patch
-RUN git init /src/llvm-project && \
+RUN sed -i 's/\r$//' /src/bolt-threaded-dispatch.patch && \
+    git init /src/llvm-project && \
     cd /src/llvm-project && \
     git remote add origin "${LLVM_REPO}" && \
     git fetch --depth 1 origin "${LLVM_COMMIT}" && \
@@ -58,10 +69,10 @@ RUN mkdir -p /out/benchmarks/lua /out/benchmarks/vm_bench /out/benchmarks/fsm_be
     done
 
 # Minimal runtime image (~180 MB)
-FROM ubuntu:26.04
-ENV DEBIAN_FRONTEND=noninteractive
+FROM base AS runtime
 
-RUN apt-get update && \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    apt-get update --error-on=any && \
     apt-get install -y --no-install-recommends \
       python3 binutils zlib1g liblzma5 libstdc++6 && \
     rm -rf /var/lib/apt/lists/*
@@ -76,6 +87,7 @@ COPY scripts/run_all.sh /workspace/scripts/run_all.sh
 COPY scripts/container_eval.py /workspace/scripts/container_eval.py
 COPY docker/README.md /workspace/README.md
 
-RUN chmod +x /workspace/bin/* /workspace/scripts/run_all.sh /workspace/scripts/container_eval.py
+RUN sed -i 's/\r$//' /workspace/scripts/run_all.sh && \
+    chmod +x /workspace/bin/* /workspace/scripts/run_all.sh /workspace/scripts/container_eval.py
 
 CMD ["/workspace/scripts/run_all.sh"]

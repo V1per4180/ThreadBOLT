@@ -49,11 +49,11 @@
 
 ## 快速复现（Docker）
 
-### 方式一：直接拉取 GHCR 预构建镜像（推荐，秒级复现）
+### 方式一：拉取 GHCR 预构建镜像（需要镜像已发布且有读取权限）
 
 ```bash
-docker pull ghcr.io/V1per4180/bolt-threaded-dispatch:latest
-docker run --rm ghcr.io/V1per4180/bolt-threaded-dispatch:latest
+docker pull ghcr.io/v1per4180/bolt-threaded-dispatch:latest
+docker run --rm ghcr.io/v1per4180/bolt-threaded-dispatch:latest
 ```
 
 ### 方式二：克隆仓库后本地从源码一键构建
@@ -61,13 +61,26 @@ docker run --rm ghcr.io/V1per4180/bolt-threaded-dispatch:latest
 ```bash
 git clone https://github.com/V1per4180/ThreadBOLT.git
 cd ThreadBOLT
+```
 
-# 自动拉取基线 LLVM、应用 bolt-threaded-dispatch.patch、编译 llvm-bolt 与 6 个基准
+以下构建命令二选一。请使用启用 BuildKit 的 Docker（Windows 下使用 Linux 容器）。构建会自动拉取基线 LLVM、应用补丁、编译 llvm-bolt 与 6 个基准。
+
+**使用 Ubuntu 官方源**
+
+```bash
 docker build -t bolt-threaded-dispatch:latest .
+```
 
-# 若超时可以加上清华源镜像参数
-# docker build --build-arg LLVM_REPO=https://mirrors.tuna.tsinghua.edu.cn/git/llvm-project.git -t bolt-threaded-dispatch:latest .
+**使用中科大镜像**（适用于 apt-get 下载出现 502、unexpected EOF 或超时）
 
-# 运行全流程插桩、重写、正确性比对与性能对比
+```bash
+docker build --progress=plain --build-arg UBUNTU_MIRROR=http://mirrors.ustc.edu.cn/ubuntu -t bolt-threaded-dispatch:latest .
+```
+
+确认 Dockerfile 包含 `ARG UBUNTU_MIRROR`。此参数同时修改编译和运行阶段的 Ubuntu 软件源（含安全更新）。首次构建时，APT 的下载日志应显示 `mirrors.ustc.edu.cn`。若下载中断，重跑同一条命令可复用已缓存的软件包。`LLVM_REPO` 仅用于切换 LLVM 源码仓库。
+
+**构建成功后运行实验**
+
+```bash
 docker run --rm -e BOLT_PIN_CORE=0 bolt-threaded-dispatch:latest
 ```
